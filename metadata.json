@@ -1,0 +1,6 @@
+{
+  "name": "NoticeLens AI",
+  "description": "AI-powered school notice understanding workspace for students and parents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
