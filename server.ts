@@ -126,7 +126,11 @@ export async function createApp(
   options: CreateAppOptions = {},
 ): Promise<Express> {
   const prod = options.isProduction ?? isProduction;
-  const distDir = options.distDir ?? path.resolve(__dirname, 'dist');
+  const defaultDistDir =
+    path.basename(__dirname) === 'dist-server'
+      ? path.resolve(__dirname, '..', 'dist')
+      : path.resolve(__dirname, 'dist');
+  const distDir = options.distDir ?? defaultDistDir;
   const tempStore = options.tempStore ?? new TempDocumentStore();
   const maxConcurrentValidations = parsePositiveInt(
     options.maxConcurrentValidations ?? process.env.MAX_CONCURRENT_VALIDATIONS,

@@ -31,7 +31,9 @@ interface ActiveExtractionTask {
 }
 
 const DEFAULT_WORKER_SCRIPT_URL = new URL(
-  './pdfExtractionWorker.ts',
+  import.meta.url.endsWith('.ts')
+    ? './pdfExtractionWorker.ts'
+    : './pdfExtractionWorker.js',
   import.meta.url,
 );
 

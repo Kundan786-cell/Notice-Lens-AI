@@ -37,7 +37,9 @@ interface ActiveTask {
 }
 
 const DEFAULT_WORKER_SCRIPT_URL = new URL(
-  './structuralValidationWorker.ts',
+  import.meta.url.endsWith('.ts')
+    ? './structuralValidationWorker.ts'
+    : './structuralValidationWorker.js',
   import.meta.url,
 );
 

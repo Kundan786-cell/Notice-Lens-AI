@@ -43,7 +43,9 @@ interface ActiveOcrTask {
 }
 
 const DEFAULT_OCR_WORKER_SCRIPT_URL = new URL(
-  './imageOcrWorker.ts',
+  import.meta.url.endsWith('.ts')
+    ? './imageOcrWorker.ts'
+    : './imageOcrWorker.js',
   import.meta.url,
 );
 

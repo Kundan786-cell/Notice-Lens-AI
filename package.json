@@ -3,13 +3,19 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
-    "build": "vite build",
+    "start": "node dist-server/server.js",
+    "build": "vite build && rm -rf dist-server && esbuild server.ts server/pdfExtractionWorker.ts server/imageOcrWorker.ts server/structuralValidationWorker.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outdir=dist-server --entry-names=[name]",
+    "build:client": "vite build",
+    "build:server": "rm -rf dist-server && esbuild server.ts server/pdfExtractionWorker.ts server/imageOcrWorker.ts server/structuralValidationWorker.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outdir=dist-server --entry-names=[name]",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist dist-server server.js",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test --test-concurrency=1 server.test.ts server/*.test.ts src/components/ui/ErrorBoundary.test.tsx src/pages/pages.test.tsx src/utils/*.test.ts"
   },
   "dependencies": {
     "@cantoo/pdf-lib": "^2.11.1",
