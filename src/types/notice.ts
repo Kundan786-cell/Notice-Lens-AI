@@ -75,6 +75,8 @@ export interface UploadNoticeResponse {
 export interface ApiErrorResponse {
   error: string;
   message: string;
+  code?: PublicExtractionErrorCode | string;
+  documentId?: string;
 }
 
 export type SupportedImageNoticeFileType = Exclude<
@@ -192,3 +194,40 @@ export interface NoticeExtractionErrorResponse extends ApiErrorResponse {
   documentId?: string;
 }
 
+export type NoticeExtractionPhase =
+  | 'idle'
+  | 'uploading'
+  | 'extracting'
+  | 'complete'
+  | 'partial'
+  | 'low_confidence'
+  | 'cancelled'
+  | 'error';
+
+export type ExtractionErrorRecovery = 'retry_extract' | 'reupload_required';
+
+export interface NoticeExtractionFailureInfo {
+  httpStatus?: number;
+  code?: PublicExtractionErrorCode;
+  error: string;
+  message: string;
+  recovery: ExtractionErrorRecovery;
+  retryAfterSeconds?: number;
+  retryAvailableAt?: number;
+}
+
+export interface SessionNoticeExtractionRecord {
+  id: string;
+  documentId: string;
+  fileName: string;
+  fileType: SupportedNoticeFileType;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  structure?: NoticeStructureInfo;
+  phase: NoticeExtractionPhase;
+  result: NoticeExtractionSuccessResponse | null;
+  failure: NoticeExtractionFailureInfo | null;
+}

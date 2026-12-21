@@ -6,6 +6,7 @@
 import {useState} from 'react';
 import {PageShell} from './components/layout/PageShell';
 import {ErrorBoundary} from './components/ui/ErrorBoundary';
+import {useNoticeExtraction} from './hooks/useNoticeExtraction';
 import {useRouter} from './hooks/useRouter';
 import {useWorkspace} from './hooks/useWorkspace';
 import {AboutPage} from './pages/AboutPage';
@@ -18,6 +19,7 @@ import {UploadPage} from './pages/UploadPage';
 export default function App() {
   const {currentPage, pathname, navigate} = useRouter();
   const {status, data, error, reload} = useWorkspace();
+  const extraction = useNoticeExtraction();
   const [selectedNoticeId, setSelectedNoticeId] = useState<string | null>(null);
 
   return (
@@ -36,7 +38,9 @@ export default function App() {
             onSelectNotice={setSelectedNoticeId}
           />
         )}
-        {currentPage === 'upload' && <UploadPage onNavigate={navigate} />}
+        {currentPage === 'upload' && (
+          <UploadPage onNavigate={navigate} extraction={extraction} />
+        )}
         {currentPage === 'analysis' && (
           <AnalysisPage
             status={status}
@@ -46,6 +50,7 @@ export default function App() {
             onNavigate={navigate}
             selectedNoticeId={selectedNoticeId}
             onSelectNotice={setSelectedNoticeId}
+            extraction={extraction}
           />
         )}
         {currentPage === 'checklist' && (

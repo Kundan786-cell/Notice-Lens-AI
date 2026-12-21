@@ -1,5 +1,7 @@
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   FileText,
   FileUp,
@@ -8,6 +10,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import {
   useEffect,
@@ -19,11 +22,11 @@ import {
   type FormEvent,
 } from 'react';
 import {SurfaceCard} from '../components/ui/Card';
+import type {UseNoticeExtractionResult} from '../hooks/useNoticeExtraction';
 import type {
-  ApiErrorResponse,
+  NoticeExtractionPhase,
   PageId,
   SupportedNoticeFileType,
-  UploadNoticeResponse,
 } from '../types/notice';
 import {
   hasFileDragPayload,
@@ -34,10 +37,18 @@ import {
   validateNoticeFileBytes,
   validateNoticeFileMetadata,
 } from '../utils/fileValidation';
+import {
+  canRetryExtraction,
+  getExtractionOutcomeLabel,
+  getRemainingRetrySeconds,
+  isDocumentExpired,
+  MAX_SESSION_EXTRACTIONS,
+} from '../utils/noticeExtraction';
 import {formatFileSize} from '../utils/validation';
 
 interface UploadPageProps {
   onNavigate: (page: PageId) => void;
+  extraction?: UseNoticeExtractionResult;
 }
 
 interface ValidatedFileState {
@@ -55,13 +66,48 @@ const FILE_TYPE_LABELS: Record<SupportedNoticeFileType, string> = {
   webp: 'WEBP Image',
 };
 
-export function UploadPage({onNavigate}: UploadPageProps) {
+const BADGE_CLASSES: Record<NoticeExtractionPhase, string> = {
+  idle: 'border-slate-200 bg-slate-100 text-slate-700',
+  uploading: 'border-blue-200 bg-blue-50 text-blue-800',
+  extracting: 'border-blue-200 bg-blue-50 text-blue-800',
+  complete: 'border-emerald-200 bg-emerald-100 text-emerald-900',
+  partial: 'border-amber-300 bg-amber-100 text-amber-900',
+  low_confidence: 'border-amber-300 bg-amber-100 text-amber-900',
+  cancelled: 'border-slate-300 bg-slate-100 text-slate-800',
+  error: 'border-red-200 bg-red-100 text-red-900',
+};
+
+const FALLBACK_EXTRACTION: UseNoticeExtractionResult = {
+  records: [],
+  activeRecordId: null,
+  activeRecord: null,
+  phase: 'idle',
+  uploadError: null,
+  isBusy: false,
+  nowMs: 0,
+  startUploadAndExtract: async () => {},
+  retryExtraction: async () => {},
+  cancel: () => {},
+  clearActive: () => {},
+  selectRecord: () => {},
+};
+
+export function UploadPage({onNavigate, extraction}: UploadPageProps) {
+  const session = extraction ?? FALLBACK_EXTRACTION;
+  const {
+    records,
+    activeRecord,
+    phase,
+    uploadError,
+    isBusy,
+    nowMs,
+  } = session;
+
   const fileId = useId();
   const fileGroupLabelId = useId();
   const fileInstructionsId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const selectionTokenRef = useRef(0);
-  const isSubmittingRef = useRef(false);
 
   const [selectedFile, setSelectedFile] = useState<ValidatedFileState | null>(
     null,
@@ -69,10 +115,33 @@ export function UploadPage({onNavigate}: UploadPageProps) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [isDragActive, setIsDragActive] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadSuccess, setUploadSuccess] =
-    useState<UploadNoticeResponse | null>(null);
+
+  const effectiveNowMs = nowMs > 0 ? nowMs : Date.now();
+  const uploadRetryRemaining =
+    typeof uploadError?.retryAvailableAt === 'number' &&
+    uploadError.retryAvailableAt > effectiveNowMs
+      ? Math.ceil((uploadError.retryAvailableAt - effectiveNowMs) / 1000)
+      : 0;
+  const activeRetryRemaining = getRemainingRetrySeconds(
+    activeRecord,
+    effectiveNowMs,
+  );
+  const activeDocumentExpired = activeRecord
+    ? isDocumentExpired(activeRecord.expiresAt, effectiveNowMs)
+    : false;
+  const activeCanRetryNow = canRetryExtraction(activeRecord, effectiveNowMs);
+  const activeSupportsRetry =
+    Boolean(activeRecord) &&
+    (activeRecord?.phase === 'error' || activeRecord?.phase === 'cancelled') &&
+    activeRecord?.failure?.recovery === 'retry_extract' &&
+    !activeDocumentExpired;
+  const activeResult = activeRecord?.result ?? null;
+  const hasExtractionOutcome =
+    Boolean(activeRecord) &&
+    (activeRecord?.phase === 'complete' ||
+      activeRecord?.phase === 'partial' ||
+      activeRecord?.phase === 'low_confidence') &&
+    Boolean(activeResult);
 
   useEffect(() => {
     return () => {
@@ -83,10 +152,10 @@ export function UploadPage({onNavigate}: UploadPageProps) {
   }, [previewUrl]);
 
   useEffect(() => {
-    if (isUploading) {
+    if (isBusy) {
       setIsDragActive(false);
     }
-  }, [isUploading]);
+  }, [isBusy]);
 
   function clearInputValue() {
     if (fileInputRef.current) {
@@ -94,24 +163,46 @@ export function UploadPage({onNavigate}: UploadPageProps) {
     }
   }
 
-  function handleRemoveFile() {
-    if (isUploading) {
-      return;
-    }
+  function resetLocalSelection() {
     selectionTokenRef.current += 1;
     setSelectedFile(null);
     setPreviewUrl(null);
     setFileError(null);
-    setUploadError(null);
-    setUploadSuccess(null);
     clearInputValue();
   }
 
+  function handleRemoveFile() {
+    if (isBusy) {
+      return;
+    }
+    resetLocalSelection();
+    if (activeRecord || uploadError || phase !== 'idle') {
+      session.clearActive();
+    }
+  }
+
+  function handleUploadAnother() {
+    if (isBusy) {
+      return;
+    }
+    resetLocalSelection();
+    session.clearActive();
+  }
+
+  function handleViewAnalysis(recordId: string) {
+    session.selectRecord(recordId);
+    onNavigate('analysis');
+  }
+
   async function processSelectedFile(file: File) {
+    if (isBusy) {
+      return;
+    }
     const token = ++selectionTokenRef.current;
     setFileError(null);
-    setUploadError(null);
-    setUploadSuccess(null);
+    if (activeRecord || uploadError || phase !== 'idle') {
+      session.clearActive();
+    }
 
     const metaCheck = validateNoticeFileMetadata(
       {
@@ -199,7 +290,7 @@ export function UploadPage({onNavigate}: UploadPageProps) {
   function handleDragEnter(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
-    if (isUploading || !hasFileDragPayload(event.dataTransfer)) {
+    if (isBusy || !hasFileDragPayload(event.dataTransfer)) {
       return;
     }
     setIsDragActive(true);
@@ -209,9 +300,9 @@ export function UploadPage({onNavigate}: UploadPageProps) {
     event.preventDefault();
     event.stopPropagation();
     if (event.dataTransfer) {
-      event.dataTransfer.dropEffect = isUploading ? 'none' : 'copy';
+      event.dataTransfer.dropEffect = isBusy ? 'none' : 'copy';
     }
-    if (!isUploading && hasFileDragPayload(event.dataTransfer) && !isDragActive) {
+    if (!isBusy && hasFileDragPayload(event.dataTransfer) && !isDragActive) {
       setIsDragActive(true);
     }
   }
@@ -219,7 +310,7 @@ export function UploadPage({onNavigate}: UploadPageProps) {
   function handleDragLeave(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
-    if (isUploading) {
+    if (isBusy) {
       resetDragState();
       return;
     }
@@ -235,19 +326,17 @@ export function UploadPage({onNavigate}: UploadPageProps) {
     event.stopPropagation();
     resetDragState();
 
-    if (isUploading) {
+    if (isBusy) {
       return;
     }
 
     const selection = selectSingleDroppedFile(event.dataTransfer?.files);
     if (!selection.ok) {
-      selectionTokenRef.current += 1;
-      setSelectedFile(null);
-      setPreviewUrl(null);
-      setUploadError(null);
-      setUploadSuccess(null);
+      resetLocalSelection();
+      if (activeRecord || uploadError || phase !== 'idle') {
+        session.clearActive();
+      }
       setFileError(selection.error);
-      clearInputValue();
       return;
     }
 
@@ -255,70 +344,38 @@ export function UploadPage({onNavigate}: UploadPageProps) {
     void processSelectedFile(selection.file);
   }
 
-  async function performUpload() {
-    if (isSubmittingRef.current || !selectedFile || fileError) {
+  function performUploadAndExtract() {
+    if (isBusy || !selectedFile || fileError || uploadRetryRemaining > 0) {
       return;
     }
-
-    isSubmittingRef.current = true;
-    setIsUploading(true);
-    setUploadError(null);
-    setUploadSuccess(null);
-
-    try {
-      const formData = new FormData();
-      const uploadBody =
-        selectedFile.file.type.trim().toLowerCase() === selectedFile.mimeType
-          ? selectedFile.file
-          : new Blob([selectedFile.file], {type: selectedFile.mimeType});
-      formData.append('file', uploadBody, selectedFile.name);
-
-      const response = await fetch('/api/notices/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      let payload: UploadNoticeResponse | ApiErrorResponse | null = null;
-      try {
-        payload = (await response.json()) as
-          | UploadNoticeResponse
-          | ApiErrorResponse;
-      } catch {
-        payload = null;
-      }
-
-      if (!response.ok) {
-        const message =
-          payload && 'message' in payload && payload.message
-            ? payload.message
-            : `Upload failed with status ${response.status}.`;
-        setUploadError(message);
-        return;
-      }
-
-      if (!payload || !('documentId' in payload)) {
-        setUploadError('Server returned an unexpected upload response.');
-        return;
-      }
-
-      setUploadSuccess(payload);
-    } catch {
-      setUploadError(
-        'Network error while uploading the notice. Please check your connection and try again.',
-      );
-    } finally {
-      isSubmittingRef.current = false;
-      setIsUploading(false);
-    }
+    void session.startUploadAndExtract({
+      file: selectedFile.file,
+      fileType: selectedFile.fileType,
+      name: selectedFile.name,
+      size: selectedFile.size,
+      mimeType: selectedFile.mimeType,
+    });
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void performUpload();
+    performUploadAndExtract();
   }
 
   const canUpload =
-    Boolean(selectedFile) && !fileError && !isUploading && !uploadSuccess;
+    Boolean(selectedFile) &&
+    !fileError &&
+    !isBusy &&
+    !hasExtractionOutcome &&
+    uploadRetryRemaining === 0 &&
+    !(activeRecord && (activeRecord.phase === 'error' || activeRecord.phase === 'cancelled'));
+
+  const submitLabel =
+    phase === 'uploading'
+      ? 'Uploading notice...'
+      : phase === 'extracting'
+        ? 'Extracting text...'
+        : 'Upload & Extract Notice';
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -353,14 +410,14 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                 onDragEnd={resetDragState}
                 onDrop={handleDrop}
                 className={`mt-2 rounded-xl border-2 border-dashed p-5 text-center transition-colors sm:p-6 ${
-                  isDragActive && !isUploading
+                  isDragActive && !isBusy
                     ? 'border-blue-600 bg-blue-50/90 ring-4 ring-blue-100'
                     : 'border-slate-300 bg-slate-50'
                 }`}
               >
                 <FileUp
                   className={`mx-auto h-7 w-7 transition-transform duration-150 ${
-                    isDragActive && !isUploading
+                    isDragActive && !isBusy
                       ? 'scale-110 text-blue-700'
                       : 'text-slate-500'
                   }`}
@@ -368,12 +425,12 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                 />
                 <p
                   className={`mt-2 text-sm font-medium ${
-                    isDragActive && !isUploading
+                    isDragActive && !isBusy
                       ? 'text-blue-900'
                       : 'text-slate-800'
                   }`}
                 >
-                  {isDragActive && !isUploading
+                  {isDragActive && !isBusy
                     ? 'Drop your notice file here'
                     : selectedFile
                       ? 'Drag and drop a new file to replace, or choose one below'
@@ -381,12 +438,12 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                 </p>
                 <p
                   className={`mt-1 text-xs ${
-                    isDragActive && !isUploading
+                    isDragActive && !isBusy
                       ? 'text-blue-700'
                       : 'text-slate-500'
                   }`}
                 >
-                  {isDragActive && !isUploading
+                  {isDragActive && !isBusy
                     ? 'Release to validate and attach your PDF, JPEG, PNG, or WEBP file'
                     : 'Supported formats: PDF, JPEG, PNG, WEBP · Max size: 10 MB'}
                 </p>
@@ -395,7 +452,7 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                   <label
                     htmlFor={fileId}
                     className={`inline-flex min-h-[44px] items-center justify-center rounded-lg border px-4 py-2 text-sm font-medium transition-colors focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-700 whitespace-nowrap ${
-                      isUploading
+                      isBusy
                         ? 'cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400'
                         : 'cursor-pointer border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
                     }`}
@@ -406,7 +463,7 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                       id={fileId}
                       name="file"
                       type="file"
-                      disabled={isUploading}
+                      disabled={isBusy}
                       accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
                       aria-describedby={`${fileGroupLabelId} ${fileInstructionsId}`}
                       onChange={(event) => {
@@ -419,7 +476,7 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                   {selectedFile && (
                     <button
                       type="button"
-                      disabled={isUploading}
+                      disabled={isBusy}
                       onClick={handleRemoveFile}
                       aria-label={`Remove selected file ${selectedFile.name}`}
                       className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
@@ -499,7 +556,49 @@ export function UploadPage({onNavigate}: UploadPageProps) {
               </div>
             )}
 
-            {uploadError && (
+            {isBusy && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex flex-col gap-3 rounded-lg border border-blue-200 bg-blue-50 p-4 text-blue-950 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-3">
+                  <Loader2
+                    className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-blue-700"
+                    aria-hidden="true"
+                  />
+                  <div className="text-sm">
+                    <p className="font-semibold">
+                      {phase === 'uploading'
+                        ? 'Step 1 of 2: Uploading notice...'
+                        : 'Step 2 of 2: Extracting text...'}
+                    </p>
+                    <p className="mt-0.5 text-blue-800">
+                      {phase === 'uploading'
+                        ? 'Sending the validated file to temporary server memory.'
+                        : activeRecord?.fileType === 'pdf'
+                          ? 'Reading native text from the uploaded PDF document.'
+                          : 'Running OCR text extraction on the uploaded notice image.'}
+                    </p>
+                    {activeRecord && (
+                      <p className="mt-1 font-mono text-xs text-blue-900">
+                        Document ID: {activeRecord.documentId}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => session.cancel()}
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-blue-300 bg-white px-3.5 py-2 text-xs font-semibold text-blue-900 transition-colors hover:bg-blue-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                >
+                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+              </div>
+            )}
+
+            {!isBusy && uploadError && (
               <div
                 role="alert"
                 className="flex flex-col gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-red-900 sm:flex-row sm:items-center sm:justify-between"
@@ -510,75 +609,266 @@ export function UploadPage({onNavigate}: UploadPageProps) {
                     aria-hidden="true"
                   />
                   <div className="text-sm">
-                    <p className="font-semibold">Upload failed</p>
-                    <p className="mt-0.5 text-red-800">{uploadError}</p>
+                    <p className="font-semibold">
+                      {phase === 'cancelled'
+                        ? 'Upload cancelled'
+                        : 'Upload failed'}
+                    </p>
+                    <p className="mt-0.5 text-red-800">{uploadError.message}</p>
+                    {uploadRetryRemaining > 0 && (
+                      <p className="mt-1 font-mono text-xs text-red-900 tabular-nums">
+                        Please wait {uploadRetryRemaining}s before retrying.
+                      </p>
+                    )}
                   </div>
                 </div>
-                {canUpload && (
+                {selectedFile && !fileError && (
                   <button
                     type="button"
-                    onClick={() => {
-                      void performUpload();
-                    }}
-                    className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-800 transition-colors hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                    disabled={uploadRetryRemaining > 0}
+                    onClick={performUploadAndExtract}
+                    className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-800 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Retry Upload</span>
+                    <span>
+                      {uploadRetryRemaining > 0
+                        ? `Retry Upload (${uploadRetryRemaining}s)`
+                        : 'Retry Upload'}
+                    </span>
                   </button>
                 )}
               </div>
             )}
 
-            {uploadSuccess && (
+            {!isBusy &&
+              activeRecord &&
+              (activeRecord.phase === 'error' ||
+                activeRecord.phase === 'cancelled') && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-900"
+                >
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="flex items-start gap-3">
+                      <AlertCircle
+                        className="mt-0.5 h-5 w-5 shrink-0 text-red-700"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 space-y-2 text-sm">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold">
+                            {activeRecord.phase === 'cancelled'
+                              ? 'Extraction cancelled'
+                              : 'Text extraction failed'}
+                          </p>
+                          <span
+                            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${BADGE_CLASSES[activeRecord.phase]}`}
+                          >
+                            {getExtractionOutcomeLabel(activeRecord.phase)}
+                          </span>
+                        </div>
+                        <p className="text-red-800">
+                          {activeRecord.failure?.message ??
+                            'Unable to extract text from this document.'}
+                        </p>
+                        <dl className="grid grid-cols-1 gap-2 border-t border-red-200 pt-2.5 text-xs sm:grid-cols-3">
+                          <div>
+                            <dt className="text-red-800">Document ID</dt>
+                            <dd className="mt-0.5 truncate font-mono font-medium text-red-950">
+                              {activeRecord.documentId}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-red-800">Format &amp; Size</dt>
+                            <dd className="mt-0.5 font-mono font-medium text-red-950 tabular-nums">
+                              {activeRecord.fileType.toUpperCase()}
+                              {' · '}
+                              {formatFileSize(activeRecord.sizeBytes)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-red-800">Temporary Expiry</dt>
+                            <dd className="mt-0.5 font-mono font-medium text-red-950 tabular-nums">
+                              {activeDocumentExpired
+                                ? 'Expired'
+                                : new Date(
+                                    activeRecord.expiresAt,
+                                  ).toLocaleTimeString()}
+                            </dd>
+                          </div>
+                        </dl>
+                        {!activeSupportsRetry && (
+                          <p className="text-xs text-red-800">
+                            Please upload the notice again to retry text
+                            extraction.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2.5 border-t border-red-200 pt-3">
+                    {activeSupportsRetry && (
+                      <button
+                        type="button"
+                        disabled={!activeCanRetryNow}
+                        onClick={() => {
+                          void session.retryExtraction(activeRecord.id);
+                        }}
+                        className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-900 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {activeRetryRemaining > 0
+                            ? `Retry Extraction (${activeRetryRemaining}s)`
+                            : 'Retry Extraction'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleUploadAnother}
+                      className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-900 transition-colors hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                    >
+                      Upload Another Notice
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {!isBusy && activeRecord && hasExtractionOutcome && activeResult && (
               <div
                 role="status"
                 aria-live="polite"
-                className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-emerald-950"
+                className={`rounded-lg border p-4 ${
+                  activeRecord.phase === 'complete'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                    : 'border-amber-300 bg-amber-50 text-amber-950'
+                }`}
               >
                 <div className="flex items-start gap-3">
-                  <CheckCircle2
-                    className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0 flex-1 space-y-2 text-sm">
-                    <p className="font-semibold">Notice uploaded securely</p>
-                    <p className="text-emerald-900">{uploadSuccess.message}</p>
-                    <dl className="grid grid-cols-1 gap-2 border-t border-emerald-200 pt-2.5 text-xs sm:grid-cols-3">
+                  {activeRecord.phase === 'complete' ? (
+                    <CheckCircle2
+                      className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <AlertTriangle
+                      className="mt-0.5 h-5 w-5 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-2.5 text-sm">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-semibold">
+                        {activeRecord.phase === 'complete'
+                          ? 'Text extraction complete'
+                          : activeRecord.phase === 'partial'
+                            ? 'Partial text extracted'
+                            : 'Low-confidence text extracted'}
+                      </p>
+                      <span
+                        data-extraction-status={activeRecord.phase}
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${BADGE_CLASSES[activeRecord.phase]}`}
+                      >
+                        {getExtractionOutcomeLabel(activeRecord.phase)}
+                      </span>
+                    </div>
+
+                    <p
+                      className={
+                        activeRecord.phase === 'complete'
+                          ? 'text-emerald-900'
+                          : 'text-amber-900'
+                      }
+                    >
+                      {activeResult.pipeline === 'pdf_native'
+                        ? `Extracted native text from ${activeResult.completeness.extractedPageCount} of ${activeResult.completeness.pageCount} ${
+                            activeResult.completeness.pageCount === 1
+                              ? 'page'
+                              : 'pages'
+                          }.`
+                        : `OCR completed with ${Math.round(activeResult.confidence.score)}% confidence (${activeResult.confidence.band} band).`}
+                    </p>
+
+                    {activeResult.warning && (
+                      <div className="rounded-md border border-amber-300 bg-white/80 p-2.5 text-xs text-amber-950">
+                        {activeResult.warning}
+                      </div>
+                    )}
+
+                    {activeResult.pipeline === 'image_ocr' && (
+                      <p className="text-xs text-slate-700">
+                        {activeResult.confidence.disclaimer}
+                      </p>
+                    )}
+
+                    <dl
+                      className={`grid grid-cols-1 gap-2 border-t pt-2.5 text-xs sm:grid-cols-3 ${
+                        activeRecord.phase === 'complete'
+                          ? 'border-emerald-200'
+                          : 'border-amber-200'
+                      }`}
+                    >
                       <div>
-                        <dt className="text-emerald-800">Document ID</dt>
-                        <dd className="mt-0.5 truncate font-mono font-medium text-emerald-950">
-                          {uploadSuccess.documentId}
+                        <dt className="text-slate-600">Document ID</dt>
+                        <dd className="mt-0.5 truncate font-mono font-medium text-slate-950">
+                          {activeRecord.documentId}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-emerald-800">Format &amp; Size</dt>
-                        <dd className="mt-0.5 font-mono font-medium text-emerald-950 tabular-nums">
-                          {uploadSuccess.fileType.toUpperCase()}
-                          {uploadSuccess.structure?.pageCount !== undefined &&
-                            ` (${uploadSuccess.structure.pageCount} ${
-                              uploadSuccess.structure.pageCount === 1
+                        <dt className="text-slate-600">Format &amp; Size</dt>
+                        <dd className="mt-0.5 font-mono font-medium text-slate-950 tabular-nums">
+                          {activeRecord.fileType.toUpperCase()}
+                          {activeRecord.structure?.pageCount !== undefined &&
+                            ` (${activeRecord.structure.pageCount} ${
+                              activeRecord.structure.pageCount === 1
                                 ? 'page'
                                 : 'pages'
                             })`}
-                          {uploadSuccess.structure?.width !== undefined &&
-                            uploadSuccess.structure?.height !== undefined &&
-                            ` (${uploadSuccess.structure.width}×${uploadSuccess.structure.height})`}
+                          {activeRecord.structure?.width !== undefined &&
+                            activeRecord.structure?.height !== undefined &&
+                            ` (${activeRecord.structure.width}×${activeRecord.structure.height})`}
                           {' · '}
-                          {formatFileSize(uploadSuccess.sizeBytes)}
+                          {formatFileSize(activeRecord.sizeBytes)}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-emerald-800">Temporary Expiry</dt>
-                        <dd className="mt-0.5 font-mono font-medium text-emerald-950 tabular-nums">
-                          {new Date(uploadSuccess.expiresAt).toLocaleTimeString()}
+                        <dt className="text-slate-600">Temporary Expiry</dt>
+                        <dd className="mt-0.5 font-mono font-medium text-slate-950 tabular-nums">
+                          {new Date(activeRecord.expiresAt).toLocaleTimeString()}
                         </dd>
                       </div>
                     </dl>
-                    <div className="pt-1">
+
+                    {activeResult.pipeline === 'pdf_native' &&
+                      (activeResult.completeness.unextractedPages.length > 0 ||
+                        activeResult.completeness.blankPages.length > 0) && (
+                        <p className="font-mono text-xs text-slate-800">
+                          {activeResult.completeness.unextractedPages.length >
+                            0 &&
+                            `Unextracted pages: ${activeResult.completeness.unextractedPages.join(', ')}`}
+                          {activeResult.completeness.unextractedPages.length >
+                            0 &&
+                            activeResult.completeness.blankPages.length > 0 &&
+                            ' · '}
+                          {activeResult.completeness.blankPages.length > 0 &&
+                            `Blank pages: ${activeResult.completeness.blankPages.join(', ')}`}
+                        </p>
+                      )}
+
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
                       <button
                         type="button"
-                        onClick={handleRemoveFile}
-                        className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-emerald-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                        onClick={() => handleViewAnalysis(activeRecord.id)}
+                        className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+                      >
+                        <span>View Analysis</span>
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUploadAnother}
+                        className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
                       >
                         Upload Another Notice
                       </button>
@@ -588,20 +878,38 @@ export function UploadPage({onNavigate}: UploadPageProps) {
               </div>
             )}
 
+            {!isBusy && !activeRecord && records.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+                <span>
+                  {records.length}{' '}
+                  {records.length === 1 ? 'notice' : 'notices'} stored in this
+                  browser session (max {MAX_SESSION_EXTRACTIONS}).
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleViewAnalysis(records[0].id)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                >
+                  <span>View Analysis</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-col gap-3 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
               <button
                 type="submit"
                 disabled={!canUpload}
-                aria-busy={isUploading}
+                aria-busy={isBusy}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
               >
-                {isUploading && (
+                {isBusy && (
                   <Loader2
                     className="h-4 w-4 animate-spin"
                     aria-hidden="true"
                   />
                 )}
-                <span>{isUploading ? 'Uploading notice...' : 'Upload Notice'}</span>
+                <span>{submitLabel}</span>
               </button>
 
               <a
